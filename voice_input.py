@@ -74,7 +74,22 @@ class VoiceFrontEnd:
     def record_utterance(self):
         """Record until 'speech then silence'. Returns raw 16 kHz mono PCM16
         bytes, or None if nothing speech-like was heard within max_listen_s."""
-        import sounddevice as sd
+        try:
+            import sounddevice as sd
+            # Warm up: open and immediately close the mic so PortAudio/driver
+            # problems surface here (with a hint) instead of in the loop below.
+            with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=FRAME_SAMPLES,
+                                   dtype="int16", channels=1,
+                                   callback=lambda *a: None):
+                pass
+        # sounddevice.PortAudioError subclasses Exception (not OSError) in
+        # recent versions, so catch broadly — any failure here means "no audio".
+        except Exception as e:
+            raise RuntimeError(
+                f"microphone unavailable: {e}. On a Raspberry Pi, PortAudio is a "
+                'separate system library: sudo apt install libportaudio2. Then verify '
+                'with: python3 -c "import sounddevice as sd; sd.print_devices()"'
+            ) from e
 
         buf = bytearray()   # the audio callback appends (atomic in CPython)
 
