@@ -23,13 +23,21 @@ Properties:
 
 Usage:
     uv run llm_bittle_controller_narrative.py
+    uv run llm_bittle_controller_narrative.py --voice                 # speak commands
+    uv run llm_bittle_controller_narrative.py --voice --whisper-model small.en
     TRANSLATOR_BACKEND=litert uv run llm_bittle_controller_narrative.py
     HAILO_OLLAMA_URL=http://pi:8000 TRANSLATOR_BACKEND=hailo uv run ...
+
+Voice mode (optional):
+    pip install faster-whisper sounddevice
+    The Whisper model (base.en by default) downloads once from Hugging Face;
+    see voice_input.py for how the listening/endpointing works.
 
 needle_ab.py --narrative gives the three-way comparison (Needle direct vs
 Needle+translator vs Hailo direct) on a fixed command list.
 """
 
+import argparse
 import asyncio
 import logging
 import os
@@ -44,13 +52,20 @@ logger = logging.getLogger("llm_bittle_controller_narrative")
 class LLMBittleController(needle_mod.LLMBittleController):
     """Needle controller with a one-hop translator fallback for narratives."""
 
-    def __init__(self, bittle_address=None, debug=None):
+    def __init__(self, bittle_address=None, debug=None,
+                 voice=False, whisper_model="base.en"):
         super().__init__(bittle_address=bittle_address, debug=debug)
         try:
             self.translator = Translator()
         except ValueError as e:
             logger.warning("translator disabled: %s", e)
             self.translator = None
+        self.voice = None
+        if voice:
+            # Lazy import: typed mode must not need the audio/ASR dependencies.
+            from voice_input import VoiceFrontEnd
+            self.voice = VoiceFrontEnd(model=whisper_model)
+            print(f"🎤 Voice input ready (Whisper {whisper_model}, int8/CPU)")
 
     async def chat(self, user_message: str) -> str:
         """Needle first; if it vetoes or can't map, one translator hop."""
@@ -89,18 +104,29 @@ class LLMBittleController(needle_mod.LLMBittleController):
         if self.translator:
             print(f"Translator backend: {self.translator.backend}"
                   + (" (reachable)" if self.translator.available() else " (NOT reachable — narratives will fail back to direct commands)"))
-        print("Type your commands in natural language (e.g., 'make Bittle happy')")
-        print("Type 'exit' to quit\n")
+        if self.voice:
+            print("Speak your commands in natural language (e.g., 'make Bittle happy')")
+            print("Say 'exit' to quit, or press Ctrl-C\n")
+        else:
+            print("Type your commands in natural language (e.g., 'make Bittle happy')")
+            print("Type 'exit' to quit\n")
 
         loop = asyncio.get_event_loop()
 
         while True:
             try:
-                user_input = await loop.run_in_executor(None, input, "You: ")
-                user_input = user_input.strip()
-
-                if not user_input:
-                    continue
+                if self.voice:
+                    print("🎤 Listening...")
+                    user_input = (await loop.run_in_executor(None, self.voice.listen) or "").strip()
+                    if not user_input:
+                        print("🤷 (didn't catch that — try again)\n")
+                        continue
+                    print(f"You: {user_input}\n")
+                else:
+                    user_input = await loop.run_in_executor(None, input, "You: ")
+                    user_input = user_input.strip()
+                    if not user_input:
+                        continue
 
                 if user_input.lower() in ["exit", "quit"]:
                     print("\nGoodbye! 👋")
@@ -119,9 +145,20 @@ class LLMBittleController(needle_mod.LLMBittleController):
 
 async def main():
     """Main entry point"""
-    bittle_address = sys.argv[1] if len(sys.argv) > 1 else None
+    parser = argparse.ArgumentParser(
+        description="Needle + translator Petoi Bittle controller (typed or voice)")
+    parser.add_argument("bittle_address", nargs="?", default=None,
+                        help="Bittle Bluetooth address (default: first found)")
+    parser.add_argument("--voice", action="store_true",
+                        help="take commands by voice (Whisper; pip install faster-whisper sounddevice)")
+    parser.add_argument("--whisper-model", default="base.en",
+                        help="Whisper model name (default base.en; small.en more accurate, ~2x slower)")
+    args = parser.parse_args()
 
-    controller = LLMBittleController(bittle_address=bittle_address)
+    controller = LLMBittleController(
+        bittle_address=args.bittle_address,
+        voice=args.voice,
+        whisper_model=args.whisper_model)
 
     if not await controller.connect():
         print("\n❌ Failed to connect to Bittle")

@@ -819,7 +819,7 @@ python -c "from bittle_controller import control_bittle; control_bittle('Make Bi
 - **Multi-Robot**: Extend to control multiple Bittle robots in coordination
 - **Real-time Feedback**: Stream motor positions/battery level back to LLM during execution
 - **Emotional Expressions**: Map described emotions to predefined animation sequences
-- **Voice Commands**: Add speech-to-text front-end for hands-free control
+- **Voice Commands** (implemented): speech-to-text front-end for hands-free control — `voice_input.py` (Whisper via faster-whisper, int8/CPU, energy endpointing) plugs into `llm_bittle_controller_narrative.py --voice`; no wake word yet
 - **Performance Metrics**: Track which LLM models/tools are most efficient for Bittle control
 
 ---

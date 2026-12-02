@@ -11,9 +11,9 @@ Prerequisites:
   1. Hailo-10H module + HailoRT installed
   2. Hailo GenAI model zoo installed (https://github.com/hailo-ai/hailo_model_zoo_genai)
   3. The `hailo-ollama` server running (listens on http://localhost:8000 by default)
-  4. A model pulled into the local model store, e.g.:
+  4. A model pulled into the local model store (default qwen2:1.5b):
        curl http://localhost:8000/api/pull -H 'Content-Type: application/json' \
-            -d '{ "model": "qwen3:4b", "stream": true }'
+            -d '{ "model": "qwen2:1.5b", "stream": true }'
      See `curl http://localhost:8000/hailo/v1/list` for the exact model IDs
      of everything available for download.
 
@@ -80,9 +80,10 @@ class LLMBittleController:
         #   Qwen2-1.5B-Instruct-Function-Calling-v1 (fine-tuned for tool calling)
         # Vision-language (Qwen3-VL / Qwen2-VL) and Whisper models support
         # C++/Python only — not the Ollama API.
-        # Default to 1.7B: ~2x faster than qwen3:4b on the Hailo-10H with
-        # little loss for short tool-call turns (qwen2.5:1.5b is the fastest).
-        self.model = os.environ.get("HAILO_MODEL", "qwen3:1.7b")
+        # Default to Qwen2-1.5B: the fastest useful option on the Hailo-10H
+        # with little loss for short tool-call turns. Switch with HAILO_MODEL
+        # (e.g. qwen3:1.7b, qwen3:4b, or the function-calling fine-tune).
+        self.model = os.environ.get("HAILO_MODEL", "qwen2:1.5b")
         # The server unloads the model from the Hailo chip this long after the
         # last request (its built-in default is only 5 min); the next request
         # then spends seconds loading the model before the first token. Keep

@@ -82,7 +82,7 @@ class Translator:
             base = os.environ.get("HAILO_OLLAMA_URL", "http://localhost:8000").rstrip("/")
             self.url = base + "/api/chat"
             self.model_url = base + "/hailo/v1/list"
-            self.model = os.environ.get("HAILO_MODEL", "qwen3:1.7b")
+            self.model = os.environ.get("HAILO_MODEL", "qwen2:1.5b")
             self.kind = "ollama"
         elif self.backend == "litert":
             base = os.environ.get("LITERT_LM_URL", "http://localhost:9379").rstrip("/")
