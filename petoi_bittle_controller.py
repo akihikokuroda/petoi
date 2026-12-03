@@ -739,6 +739,22 @@ class BittleBLEController:
         print("Deactivating back touch mode...")
         return await self.send_command("Xb")
 
+    async def activate_voice_mode(self) -> bool:
+        """Activate the Petoi voice-command module (XA)."""
+        print("Activating voice module...")
+        return await self.send_command("XA")
+
+    async def deactivate_voice_mode(self) -> bool:
+        """Deactivate the Petoi voice-command module (Xa).
+
+        The module letter is 'A', not an obvious one (EXTENSION_VOICE in
+        firmware src/OpenCat.h; dispatch in src/reaction.h). The module
+        re-arms itself at every boot (voiceSyncAtStartup sends 'Ac'), so call
+        this again after each connect. No-op if no voice module is wired up.
+        """
+        print("Deactivating voice module...")
+        return await self.send_command("Xa")
+
     def resolve_light_command(self, cmd: str) -> str:
         """Resolve a light argument to the raw Bittle command to send.
 

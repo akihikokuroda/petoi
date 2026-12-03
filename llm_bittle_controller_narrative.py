@@ -167,6 +167,12 @@ async def main():
         print("  2. Pair Bittle via Bluetooth settings")
         sys.exit(1)
 
+    if controller.voice:
+        # In voice mode we speak the same words the Bittle's own voice-command
+        # module listens for, and that module re-arms itself at every boot —
+        # so mute it for this session (no-op if the board has no voice module).
+        await controller.deactivate_voice_mode()
+
     try:
         await controller.interactive_chat()
     finally:
