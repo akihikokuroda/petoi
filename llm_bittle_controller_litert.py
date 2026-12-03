@@ -106,6 +106,11 @@ class LLMBittleController:
         """Disconnect from the Bittle robot"""
         await self.bittle.disconnect()
 
+    async def deactivate_voice_mode(self) -> bool:
+        """Mute the Petoi voice-command module on the board (Xa); no-op if
+        no voice module is wired up. See the Hailo variant's docstring."""
+        return await self.bittle.deactivate_voice_mode()
+
     def get_tools(self) -> list:
         """Return tool definitions in the OpenAI tool format LiteRT-LM's
         /v1/chat/completions expects."""
