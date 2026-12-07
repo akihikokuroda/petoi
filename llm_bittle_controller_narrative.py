@@ -145,6 +145,11 @@ class LLMBittleController(needle_mod.LLMBittleController):
 
 async def main():
     """Main entry point"""
+    # Without this, the chain's logger.info/debug calls (Whisper output, raw
+    # Hailo text, Needle tool calls/stats) hit the last-resort handler and
+    # only WARNING+ would print.
+    logging.basicConfig(level=logging.DEBUG,
+                        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     parser = argparse.ArgumentParser(
         description="Needle + translator Petoi Bittle controller (typed or voice)")
     parser.add_argument("bittle_address", nargs="?", default=None,
