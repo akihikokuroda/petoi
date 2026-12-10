@@ -4,7 +4,7 @@ LLM-controlled Petoi Bittle using a LiteRT-LM OpenAI-compatible server
 Main controller that bridges LiteRT-LM tool calls to actual robot commands
 
 Requires a running `litert-lm serve` (default http://localhost:9379):
-    litert-lm import --from-huggingface-repo=google/functiongemma-270m-it functiongemma-270m-it
+    litert-lm import --from-huggingface-repo google/gemma-3n-E2B-it-litert-lm gemma-3n-E2B-it-int4.litertlm gemma4-e2b
     litert-lm serve --host 127.0.0.1 --port 9379
 """
 
@@ -59,7 +59,7 @@ class LLMBittleController:
         self.models_url = f"{base_url}/v1/models"
         # Model name in the LiteRT-LM local registry (see `litert-lm list`).
         # If unset, we pick the first model reported by GET /v1/models.
-        self.model = os.environ.get("LITERT_LM_MODEL", "functiongemma-270m-it")
+        self.model = os.environ.get("LITERT_LM_MODEL", "gemma4-e2b")
         self.conversation_history = []
         if debug is None:
             debug = os.environ.get("BITTLE_DEBUG", "").strip().lower() in (
