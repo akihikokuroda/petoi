@@ -9,11 +9,22 @@ edge model. All robot-side methods are unchanged; only what is shown to the
 model (get_system_prompt / get_tools) is slimmed. The full-featured controller
 exposes all 25 tools.
 
+Usage:
+    python llm_bittle_controller_litert_slim.py
+    python llm_bittle_controller_litert_slim.py --voice                 # speak commands
+    python llm_bittle_controller_litert_slim.py --voice --whisper-model small.en
+
+Voice mode (optional):
+    pip install faster-whisper sounddevice
+    The Whisper model (base.en by default) downloads once from Hugging Face;
+    see voice_input.py for how the listening/endpointing works.
+
 Requires a running `litert-lm serve` (default http://localhost:9379):
     litert-lm import --from-huggingface-repo google/gemma-3n-E2B-it-litert-lm gemma-3n-E2B-it-int4.litertlm gemma4-e2b
     litert-lm serve --host 127.0.0.1 --port 9379
 """
 
+import argparse
 import asyncio
 import json
 import logging
@@ -57,7 +68,8 @@ class LLMBittleController:
     MAX_HISTORY_MESSAGES = 4
     MAX_TOOL_RESULT_CHARS = 200
 
-    def __init__(self, bittle_address: Optional[str] = None, debug: Optional[bool] = None):
+    def __init__(self, bittle_address: Optional[str] = None, debug: Optional[bool] = None,
+                 voice: bool = False, whisper_model: str = "base.en"):
         self.bittle = BittleBLEController(address=bittle_address, command_delay=0.05)
         # LiteRT-LM `litert-lm serve` defaults to 0.0.0.0:9379
         base_url = os.environ.get("LITERT_LM_URL", "http://localhost:9379").rstrip("/")
@@ -73,6 +85,12 @@ class LLMBittleController:
             )
         self.debug = debug
         self._configure_logging()
+        self.voice = None
+        if voice:
+            # Lazy import: typed mode must not need the audio/ASR dependencies.
+            from voice_input import VoiceFrontEnd
+            self.voice = VoiceFrontEnd(model=whisper_model)
+            print(f"🎤 Voice input ready (Whisper {whisper_model}, int8/CPU)")
 
     def _configure_logging(self) -> None:
         """Set the module log level and add a handler when debug is enabled."""
@@ -882,18 +900,29 @@ what the robot did."""
         print("\n" + "=" * 70)
         print("🤖 LLM-Controlled Petoi Bittle")
         print("=" * 70)
-        print("Type your commands in natural language (e.g., 'make Bittle dance')")
-        print("Type 'exit' to quit\n")
+        if self.voice:
+            print("Speak your commands in natural language (e.g., 'make Bittle dance')")
+            print("Say 'exit' to quit, or press Ctrl-C\n")
+        else:
+            print("Type your commands in natural language (e.g., 'make Bittle dance')")
+            print("Type 'exit' to quit\n")
 
         loop = asyncio.get_event_loop()
 
         while True:
             try:
-                user_input = await loop.run_in_executor(None, input, "You: ")
-                user_input = user_input.strip()
-
-                if not user_input:
-                    continue
+                if self.voice:
+                    print("🎤 Listening...")
+                    user_input = (await loop.run_in_executor(None, self.voice.listen) or "").strip()
+                    if not user_input:
+                        print("🤷 (didn't catch that — try again)\n")
+                        continue
+                    print(f"You: {user_input}\n")
+                else:
+                    user_input = await loop.run_in_executor(None, input, "You: ")
+                    user_input = user_input.strip()
+                    if not user_input:
+                        continue
 
                 if user_input.lower() in ["exit", "quit"]:
                     print("\nGoodbye! 👋")
@@ -912,9 +941,20 @@ what the robot did."""
 
 async def main():
     """Main entry point"""
-    bittle_address = sys.argv[1] if len(sys.argv) > 1 else None
+    parser = argparse.ArgumentParser(
+        description="LiteRT-LM Petoi Bittle controller, slim (typed or voice)")
+    parser.add_argument("bittle_address", nargs="?", default=None,
+                        help="Bittle Bluetooth address (default: first found)")
+    parser.add_argument("--voice", action="store_true",
+                        help="take commands by voice (Whisper; pip install faster-whisper sounddevice)")
+    parser.add_argument("--whisper-model", default="base.en",
+                        help="Whisper model name (default base.en; small.en more accurate, ~2x slower)")
+    args = parser.parse_args()
 
-    controller = LLMBittleController(bittle_address=bittle_address)
+    controller = LLMBittleController(
+        bittle_address=args.bittle_address,
+        voice=args.voice,
+        whisper_model=args.whisper_model)
 
     if not await controller.connect():
         print("\n❌ Failed to connect to Bittle")
@@ -923,6 +963,12 @@ async def main():
         print("  2. Pair Bittle via Bluetooth settings")
         print("  3. Ensure `litert-lm serve` is running (default: http://localhost:9379)")
         sys.exit(1)
+
+    if controller.voice:
+        # In voice mode we speak the same words the Bittle's own voice-command
+        # module listens for, and that module re-arms itself at every boot —
+        # so mute it for this session (no-op if the board has no voice module).
+        await controller.deactivate_voice_mode()
 
     try:
         await controller.interactive_chat()
