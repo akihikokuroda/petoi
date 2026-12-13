@@ -2,8 +2,19 @@
 """
 LLM-controlled Petoi Bittle using Claude API or Mellea framework
 Main controller that bridges Claude/Mellea tool calls to actual robot commands
+
+Usage:
+    python llm_bittle_controller.py
+    python llm_bittle_controller.py --voice                 # speak commands
+    python llm_bittle_controller.py --voice --whisper-model small.en
+
+Voice mode (optional):
+    pip install faster-whisper sounddevice
+    The Whisper model (base.en by default) downloads once from Hugging Face;
+    see voice_input.py for how the listening/endpointing works.
 """
 
+import argparse
 import asyncio
 import json
 import logging
@@ -46,7 +57,8 @@ GESTURE_CLASSES = {0: "rock", 1: "paper", 2: "scissors"}
 class LLMBittleController:
     """Bridge between ollama LLM and Petoi Bittle robot"""
 
-    def __init__(self, bittle_address: Optional[str] = None, debug: Optional[bool] = None):
+    def __init__(self, bittle_address: Optional[str] = None, debug: Optional[bool] = None,
+                 voice: bool = False, whisper_model: str = "base.en"):
         self.bittle = BittleBLEController(address=bittle_address, command_delay=0.05)
         self.ollama_url = "http://localhost:11434/api/chat"
         self.model = "granite4.2:3b"
@@ -58,6 +70,12 @@ class LLMBittleController:
             )
         self.debug = debug
         self._configure_logging()
+        self.voice = None
+        if voice:
+            # Lazy import: typed mode must not need the audio/ASR dependencies.
+            from voice_input import VoiceFrontEnd
+            self.voice = VoiceFrontEnd(model=whisper_model)
+            print(f"🎤 Voice input ready (Whisper {whisper_model}, int8/CPU)")
 
     def _configure_logging(self) -> None:
         """Set the module log level and add a handler when debug is enabled."""
@@ -76,6 +94,11 @@ class LLMBittleController:
     async def disconnect(self):
         """Disconnect from the Bittle robot"""
         await self.bittle.disconnect()
+
+    async def deactivate_voice_mode(self) -> bool:
+        """Mute the Petoi voice-command module on the board (Xa); no-op if
+        no voice module is wired up. See the Hailo variant's docstring."""
+        return await self.bittle.deactivate_voice_mode()
 
     def get_tools(self) -> list:
         """Return tool definitions in the format ollama's /api/chat expects."""
@@ -1088,18 +1111,29 @@ express those concepts.
         print("\n" + "=" * 70)
         print("🤖 LLM-Controlled Petoi Bittle")
         print("=" * 70)
-        print("Type your commands in natural language (e.g., 'make Bittle dance')")
-        print("Type 'exit' to quit\n")
+        if self.voice:
+            print("Speak your commands in natural language (e.g., 'make Bittle dance')")
+            print("Say 'exit' to quit, or press Ctrl-C\n")
+        else:
+            print("Type your commands in natural language (e.g., 'make Bittle dance')")
+            print("Type 'exit' to quit\n")
 
         loop = asyncio.get_event_loop()
 
         while True:
             try:
-                user_input = await loop.run_in_executor(None, input, "You: ")
-                user_input = user_input.strip()
-
-                if not user_input:
-                    continue
+                if self.voice:
+                    print("🎤 Listening...")
+                    user_input = (await loop.run_in_executor(None, self.voice.listen) or "").strip()
+                    if not user_input:
+                        print("🤷 (didn't catch that — try again)\n")
+                        continue
+                    print(f"You: {user_input}\n")
+                else:
+                    user_input = await loop.run_in_executor(None, input, "You: ")
+                    user_input = user_input.strip()
+                    if not user_input:
+                        continue
 
                 if user_input.lower() in ["exit", "quit"]:
                     print("\nGoodbye! 👋")
@@ -1118,9 +1152,20 @@ express those concepts.
 
 async def main():
     """Main entry point"""
-    bittle_address = sys.argv[1] if len(sys.argv) > 1 else None
+    parser = argparse.ArgumentParser(
+        description="Ollama Petoi Bittle controller (typed or voice)")
+    parser.add_argument("bittle_address", nargs="?", default=None,
+                        help="Bittle Bluetooth address (default: first found)")
+    parser.add_argument("--voice", action="store_true",
+                        help="take commands by voice (Whisper; pip install faster-whisper sounddevice)")
+    parser.add_argument("--whisper-model", default="base.en",
+                        help="Whisper model name (default base.en; small.en more accurate, ~2x slower)")
+    args = parser.parse_args()
 
-    controller = LLMBittleController(bittle_address=bittle_address)
+    controller = LLMBittleController(
+        bittle_address=args.bittle_address,
+        voice=args.voice,
+        whisper_model=args.whisper_model)
 
     if not await controller.connect():
         print("\n❌ Failed to connect to Bittle")
@@ -1129,6 +1174,12 @@ async def main():
         print("  2. Pair Bittle via Bluetooth settings")
         print("  3. Set ANTHROPIC_API_KEY environment variable")
         sys.exit(1)
+
+    if controller.voice:
+        # In voice mode we speak the same words the Bittle's own voice-command
+        # module listens for, and that module re-arms itself at every boot —
+        # so mute it for this session (no-op if the board has no voice module).
+        await controller.deactivate_voice_mode()
 
     try:
         await controller.interactive_chat()
