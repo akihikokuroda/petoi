@@ -478,6 +478,22 @@ class BittleBLEController:
             print(f"❌ Failed to find notify characteristic: {e}")
             return None
 
+    @staticmethod
+    def _looks_like_sensor_data(response: str) -> bool:
+        """Heuristic: is this BLE token plausibly sensor data, as opposed to a
+        motion/pose echo or a firmware status blip?
+
+        Sensor values carry an '=' (analog '=NNN'), a tab (vision
+        'x\\ty\\tsize = w[h]'), a comma (CSV), or are a bare number (gesture
+        -1..3 / touch 0..1). Pose and skill echoes ("sit", "str", "wkF") and
+        firmware blips ("Undefined", "token!") match none of these. (The token
+        is still kept in the response queue either way — this only decides
+        whether to echo it to the console.)
+        """
+        if any(ch in response for ch in "=\t,"):
+            return True
+        return re.fullmatch(r"-?\d+", response) is not None
+
     def _notification_handler(self, sender, data):
         """Handle incoming BLE notifications."""
         try:
@@ -485,9 +501,12 @@ class BittleBLEController:
             if not response:
                 return
 
-            # Ignore handshake/info messages and echo replies
-            # ('X'/'G' are command-completion echoes; gesture values are digits)
-            if response in ("Petoi Bittle", "Bittle55_SSP", "p", "k", "R", "X", "G"):
+            # Ignore handshake/info messages and echo replies. The handshake can
+            # arrive with a trailing token ("Petoi Bittle X"), so match a prefix
+            # as well as the exact string. ('X'/'G' are command-completion
+            # echoes; gesture values are digits.)
+            if (response in ("Petoi Bittle", "Bittle55_SSP", "p", "k", "R", "X", "G")
+                    or response.startswith("Petoi Bittle")):
                 return
 
             # Check if this is IMU data
@@ -495,7 +514,17 @@ class BittleBLEController:
                 print(f"← Received IMU: {response}")
                 asyncio.create_task(self.imu_response_queue.put(response))
             else:
-                print(f"← Received: {repr(response)}")
+                # Always keep the token in the queue: a sensor value can be
+                # split across BLE packets (reader reassembles it) and the
+                # tolerant parsers skip any stray noise. But only echo the
+                # plausibly-sensor ones to the console. Every motion skill ends
+                # with the robot settling into its resting pose, and the
+                # firmware reports that ("sit") — plus occasional status blips
+                # ("Undefined", "token!") — asynchronously a few seconds after
+                # the command. Those aren't sensor data, so keep them off the
+                # terminal.
+                if self._looks_like_sensor_data(response):
+                    print(f"← Received: {repr(response)}")
                 asyncio.create_task(self.sensor_response_queue.put(response))
         except Exception as e:
             print(f"Error decoding notification: {e}")
@@ -1135,22 +1164,21 @@ class BittleBLEController:
         try:
             response = response.strip()
 
-            # Handle analog read format: =value or =value=
-            if response.startswith("="):
-                try:
-                    # Remove leading and trailing '='
-                    value_str = response[1:].rstrip("=")
-                    value = int(value_str)
+            # Handle analog read format: =value (e.g. "=512"). The '=' need not
+            # be the first character — a concurrent skill/status stream can have
+            # drained stray tokens alongside the reading (e.g. "wkFsit...!=35"),
+            # so locate the '=' rather than requiring it at the start. This
+            # mirrors parse_distance_response, which already handles it.
+            if "=" in response:
+                value_str = response.split("=", 1)[1].rstrip("=, \t\r\n").strip()
+                if re.fullmatch(r"\d+", value_str):
                     reading = LightSensorReading(
-                        brightness=value,
+                        brightness=int(value_str),
                         raw_value=response,
                     )
                     self.last_light_reading = reading
-                    print(f"✓ Parsed analog value: {value}")
+                    print(f"✓ Parsed analog value: {int(value_str)}")
                     return reading
-                except ValueError:
-                    print(f"❌ Invalid analog value: {response}")
-                    return None
 
             # Handle CSV format: lux,red,green,blue,cct,brightness
             parts = response.split(",")

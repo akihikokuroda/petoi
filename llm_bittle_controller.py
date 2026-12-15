@@ -7,6 +7,8 @@ Usage:
     python llm_bittle_controller.py
     python llm_bittle_controller.py --voice                 # speak commands
     python llm_bittle_controller.py --voice --whisper-model small.en
+    python llm_bittle_controller.py --monitor               # + background sensor monitor/analyst
+    python llm_bittle_controller.py --monitor --sensor distance   # which shared-socket sensor is clipped in
 
 Voice mode (optional):
     pip install faster-whisper sounddevice
@@ -16,6 +18,7 @@ Voice mode (optional):
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -54,16 +57,288 @@ class ToolResult:
 GESTURE_CLASSES = {0: "rock", 1: "paper", 2: "scissors"}
 
 
+# Sensors that share the Bittle's single analog/digital head socket
+# (GPIO 34/35 = A2/A3 on NyBoard). They are alternate functions of the same
+# clip, so only one can be attached at a time and the firmware will disable
+# the others the moment one is activated — see
+# docs.petoi.com/extensible-modules. ``light`` and ``distance`` read analog
+# values on the same pins; ``touch`` reads them as a digital level.
+ATTACHABLE_SENSORS = ("light", "distance", "touch")
+
+
+class _LogWriter:
+    """A stdout stand-in that demotes writes to the logger.
+
+    The BittleBLEController sensor readers print verbosely (``print(...)``);
+    the background monitor doesn't want that flooding the console every poll
+    (and interleaving with the user's input). Redirecting stdout to this
+    keeps the monitor quiet while still preserving the detail at DEBUG.
+    """
+    def __init__(self, logger: logging.Logger, level: int = logging.DEBUG):
+        self._logger = logger
+        self._level = level
+
+    def write(self, s: str) -> int:
+        if s and s.strip():
+            self._logger.log(self._level, s.rstrip("\n"))
+        return len(s)
+
+    def flush(self) -> None:
+        pass
+
+
+class BittleMonitor:
+    """Background worker that keeps sampling the Bittle's attached sensor and
+    asks a model to analyze it against the user's current goal.
+
+    ``sensor`` declares which of the shared-socket sensors is physically
+    clipped in ("light", "distance", or "touch") — only that one is polled.
+    Polling the others would return nothing and, for distance/touch, its
+    ``activate_*`` call would flip the attached module off.
+
+    It runs as a task on the shared event loop (the BLE client is bound to
+    that loop, so a plain thread cannot drive it) and offloads the blocking
+    ollama call to a worker thread. ``LLMBittleController.chat()`` reads
+    ``report()`` before every model call, so the main LLM always sees a fresh
+    condition summary — which is what makes goals like "walk forward until
+    it gets bright" work: the main model walks a step, re-reads the report,
+    and stops once the analyst says the goal is MET.
+
+    Every sensor read here holds ``controller.sensor_lock`` so a monitor poll
+    can never interleave with a sensor read the LLM dispatched; both share
+    the robot's single request/response queue.
+    """
+
+    HISTORY_LEN = 15
+
+    def __init__(self, controller: "LLMBittleController", poll_interval: float = 3.0,
+                 analyst_model: Optional[str] = None, sensor: str = "light"):
+        if sensor not in ATTACHABLE_SENSORS:
+            raise ValueError(
+                f"sensor must be one of {list(ATTACHABLE_SENSORS)}, got {sensor!r}")
+        self.controller = controller
+        # bittle / ollama_url are read from the controller at use time, not
+        # cached here, so the robot link can be (re)established underneath us.
+        self.analyst_model = analyst_model or controller.model
+        self.poll_interval = poll_interval
+        self.sensor_lock = controller.sensor_lock
+        # Which shared-socket sensor is actually clipped in — the only one we poll.
+        self.sensor = sensor
+        # Redirect the sensor readers' console prints here while polling, so the
+        # background monitor stays out of the user's terminal.
+        self._quiet_out = _LogWriter(logger)
+
+        self.goal: Optional[str] = None
+        self.history: list = []              # samples, oldest first, capped
+        self.latest: Optional[dict] = None
+        self.analysis: Optional[str] = None
+        self.analysis_error: Optional[str] = None
+        self.last_success: Optional[float] = None
+        self.last_failure: Optional[float] = None
+
+        self._stop_event: Optional[asyncio.Event] = None
+        self._task: Optional[asyncio.Task] = None
+
+    def set_goal(self, goal: str) -> None:
+        """Record the user's current request so the analyst can check it."""
+        self.goal = goal
+        self.goal_set_at = time.time()
+
+    async def start(self) -> None:
+        if self._task and not self._task.done():
+            return
+        self._stop_event = asyncio.Event()
+        self._task = asyncio.create_task(self._run(), name="bittle-monitor")
+        print(f"👁 Sensor monitor started (poll {self.poll_interval:.0f}s, analyst: {self.analyst_model})")
+
+    async def stop(self) -> None:
+        if self._stop_event:
+            self._stop_event.set()
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._task = None
+        print("👁 Sensor monitor stopped")
+
+    async def _run(self) -> None:
+        stop = self._stop_event
+        while not stop.is_set():
+            await self._cycle()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.poll_interval)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _cycle(self) -> None:
+        """One poll: sample the attached sensor (+ any new gesture/vision),
+        then ask the analyst model for a condition report."""
+        try:
+            bittle = self.controller.bittle
+            async with self.sensor_lock:
+                # The sensor readers print verbosely; route that to DEBUG so a
+                # background poll doesn't spam the console or clobber the user's
+                # input. (Held under the lock, so only this actor is printing.)
+                with contextlib.redirect_stdout(self._quiet_out):
+                    if self.sensor == "light":
+                        readings = await bittle.read_light_sensors()
+                    elif self.sensor == "distance":
+                        readings = await bittle.read_distance_sensors()
+                    else:  # "touch"
+                        readings = await bittle.read_touch_sensors()
+            gesture = bittle.get_last_gesture_reading()
+            vision = bittle.get_last_vision_reading()
+            sample = {
+                "t": time.time(),
+                "sensor": self.sensor,
+                # Store readings under the sensor key so _compact can find them.
+                self.sensor: {k: (v.to_dict() if v else None) for k, v in readings.items()},
+                "gesture": gesture.gesture if gesture else None,
+                "vision": vision.to_dict() if vision else None,
+            }
+        except Exception as e:
+            self.last_failure = time.time()
+            logger.debug("monitor poll failed: %s", e)
+            return
+
+        self._record(sample)
+        await self._analyze()
+
+    def _record(self, sample: dict) -> None:
+        self.latest = sample
+        self.history.append(sample)
+        if len(self.history) > self.HISTORY_LEN:
+            del self.history[:-self.HISTORY_LEN]
+        self.last_success = time.time()
+        logger.debug(
+            "monitor sample: %s gesture=%s vision=%s",
+            self._sample_line(sample), sample["gesture"], sample["vision"],
+        )
+
+    @staticmethod
+    def _compact(sample: dict) -> dict:
+        """Pull the headline L/R numbers out of one sample (for its sensor)."""
+        sensor = sample.get("sensor", "light")
+        readings = sample.get(sensor) or {}
+        def pick(side: str):
+            v = readings.get(side) or {}
+            return v.get("brightness") if "brightness" in v else v.get("value")
+
+        return {"sensor": sensor, "L": pick("L"), "R": pick("R")}
+
+    def _sample_line(self, sample: dict) -> str:
+        """One compact, human/model-readable line for a sample."""
+        c = self._compact(sample)
+        line = f"{c['sensor']}: L={c['L']} R={c['R']}"
+        if sample.get("gesture"):
+            line += f" | gesture: {sample['gesture']}"
+        if sample.get("vision"):
+            line += f" | vision: {sample['vision']}"
+        return line
+
+    def _analyst_prompt(self) -> str:
+        newest = self.history[-1]["t"]
+        lines = [
+            f"t-{int(newest - s['t'])}s: {self._sample_line(s)}"
+            for s in self.history
+        ]
+        goal = self.goal or "(no active goal)"
+        if self.sensor == "light":
+            level_label = ("- Light: one word per side (dark / medium / bright), "
+                           "judged relative to the earlier samples")
+        elif self.sensor == "distance":
+            level_label = ("- Distance: one word per side (clear / near / very near), "
+                           "judged relative to the earlier samples")
+        else:  # touch
+            level_label = "- Touch: one word per side (touched / not touched)"
+        return (
+            "You are a sensor analyst for a small robot dog (Petoi Bittle).\n"
+            "Only one sensor is clipped into the robot (its head has a single "
+            f"shared sensor socket); here the attached sensor is: {self.sensor}.\n"
+            "Below are its recent readings (newest last) and the user's current goal.\n\n"
+            f"Sensor readings:\n" + "\n".join(lines) + "\n\n"
+            f"Current goal: {goal}\n\n"
+            "Write a short report of at most 5 lines with exactly these labels:\n"
+            f"{level_label}\n"
+            "- Change: how the readings moved over the recent samples\n"
+            "- Goal check: if the goal has a measurable stop condition, say 'MET' or 'NOT YET' and why, based only on the readings; otherwise 'not applicable'\n"
+            "Use only the data given. Be factual and brief."
+        )
+
+    def _call_analyst(self, prompt: str) -> str:
+        resp = requests.post(
+            self.controller.ollama_url,
+            json={
+                "model": self.analyst_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "temperature": 0.2,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json().get("message", {}).get("content") or ""
+
+    async def _analyze(self) -> None:
+        try:
+            analysis = await asyncio.get_running_loop().run_in_executor(
+                None, self._call_analyst, self._analyst_prompt()
+            )
+            self.analysis = analysis.strip() or None
+            self.analysis_error = None
+            logger.debug("monitor analysis: %r", self.analysis)
+        except Exception as e:
+            self.analysis = None
+            self.analysis_error = str(e)
+            logger.debug("analyst call failed: %s", e)
+
+    def report(self) -> Optional[str]:
+        """Fresh condition report to inject into the main LLM's context.
+
+        Returns None until at least one sample has been taken.
+        """
+        if self.latest is None:
+            if self.last_failure:
+                return ("[SENSOR MONITOR] no samples yet — the robot is not "
+                        "responding to sensor reads")
+            return None
+        age = int(time.time() - self.latest["t"])
+        parts = [
+            (f"[SENSOR MONITOR — background sampling of the attached "
+             f"{self.sensor} sensor; newest sample {age}s old]"),
+            self._sample_line(self.latest),
+        ]
+        if self.analysis:
+            parts.append("Analyst: " + self.analysis)
+        elif self.analysis_error:
+            parts.append("(analyst unavailable: " + self.analysis_error
+                         + " — use the raw readings)")
+        return "\n".join(parts)
+
+
 class LLMBittleController:
     """Bridge between ollama LLM and Petoi Bittle robot"""
 
     def __init__(self, bittle_address: Optional[str] = None, debug: Optional[bool] = None,
-                 voice: bool = False, whisper_model: str = "base.en"):
+                 voice: bool = False, whisper_model: str = "base.en",
+                 monitor: bool = False, poll_interval: float = 3.0,
+                 analyst_model: Optional[str] = None, sensor: str = "light"):
         self.bittle = BittleBLEController(address=bittle_address, command_delay=0.05)
         self.ollama_url = "http://localhost:11434/api/chat"
         self.model = "granite4.2:3b"
         # self.model = "qwen3.8:27b"
         self.conversation_history = []
+        # Serializes request/response sensor reads: the monitor's poll and the
+        # LLM's sensor tool calls share the robot's single response queue.
+        self.sensor_lock = asyncio.Lock()
+        self.sensor = sensor  # which shared-socket sensor is clipped in
+        self.monitor = (
+            BittleMonitor(self, poll_interval=poll_interval,
+                          analyst_model=analyst_model, sensor=sensor)
+            if monitor else None
+        )
         if debug is None:
             debug = os.environ.get("BITTLE_DEBUG", "").strip().lower() in (
                 "1", "true", "yes", "on",
@@ -99,6 +374,16 @@ class LLMBittleController:
         """Mute the Petoi voice-command module on the board (Xa); no-op if
         no voice module is wired up. See the Hailo variant's docstring."""
         return await self.bittle.deactivate_voice_mode()
+
+    async def start_monitor(self) -> None:
+        """Start the background sensor monitor (if enabled via --monitor)."""
+        if self.monitor:
+            await self.monitor.start()
+
+    async def stop_monitor(self) -> None:
+        """Stop the background sensor monitor."""
+        if self.monitor:
+            await self.monitor.stop()
 
     def get_tools(self) -> list:
         """Return tool definitions in the format ollama's /api/chat expects."""
@@ -326,30 +611,6 @@ class LLMBittleController:
                             "maximum": 30,
                         }
                     },
-                },
-            },
-            {
-                "name": "bittle_activate_light",
-                "description": "Activate the light sensor mode (enables the light module on the shared sensor pins).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                },
-            },
-            {
-                "name": "bittle_activate_distance",
-                "description": "Activate the IR distance sensor mode (enables the distance module on the shared sensor pins).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                },
-            },
-            {
-                "name": "bittle_activate_touch",
-                "description": "Activate the touch sensor mode (enables the touch module on the shared sensor pins).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
                 },
             },
             {
@@ -602,7 +863,10 @@ class LLMBittleController:
     async def read_distance(self, side: str = "both") -> ToolResult:
         """Read the IR distance sensor(s). side: 'L', 'R', or 'both'."""
         try:
-            await self.bittle.activate_distance_mode()
+            # Intentionally NOT activating the distance module: 'XD' enables the
+            # dog's automatic distance reaction, which overrides our control. The
+            # read below is a plain analog pin read (same mechanism as the light
+            # read, which works without the module active).
             if side and side.upper() in ("L", "R"):
                 reading = await self.bittle.read_distance_sensor(side=side.upper())
                 if reading is None:
@@ -627,7 +891,9 @@ class LLMBittleController:
     async def read_touch(self, side: str = "both") -> ToolResult:
         """Read the touch pad(s). side: 'L', 'R', or 'both'."""
         try:
-            await self.bittle.activate_touch_mode()
+            # Intentionally NOT activating the touch module: 'XT' enables the
+            # dog's automatic touch reaction (e.g. reacting when petted), which
+            # overrides our control. The read below is a plain digital pin read.
             if side and side.upper() in ("L", "R"):
                 reading = await self.bittle.read_touch_sensor(side=side.upper())
                 if reading is None:
@@ -710,47 +976,6 @@ class LLMBittleController:
             )
         except Exception as e:
             return ToolResult(success=False, message=f"Failed to read vision sensor: {e}")
-
-    async def activate_light(self) -> ToolResult:
-        """Activate the light sensor mode."""
-        try:
-            success = await self.bittle.activate_light_mode()
-            return ToolResult(
-                success=success,
-                message="Light sensor mode activated"
-                if success
-                else "Failed to activate light sensor mode",
-            )
-        except Exception as e:
-            return ToolResult(success=False, message=f"Failed to activate light sensor mode: {e}")
-
-    async def activate_distance(self) -> ToolResult:
-        """Activate the IR distance sensor mode."""
-        try:
-            success = await self.bittle.activate_distance_mode()
-            return ToolResult(
-                success=success,
-                message="IR distance sensor mode activated"
-                if success
-                else "Failed to activate distance sensor mode",
-            )
-        except Exception as e:
-            return ToolResult(
-                success=False, message=f"Failed to activate distance sensor mode: {e}"
-            )
-
-    async def activate_touch(self) -> ToolResult:
-        """Activate the touch sensor mode."""
-        try:
-            success = await self.bittle.activate_touch_mode()
-            return ToolResult(
-                success=success,
-                message="Touch sensor mode activated"
-                if success
-                else "Failed to activate touch sensor mode",
-            )
-        except Exception as e:
-            return ToolResult(success=False, message=f"Failed to activate touch sensor mode: {e}")
 
     async def activate_back_touch(self) -> ToolResult:
         """Activate the back touch sensor mode."""
@@ -876,71 +1101,73 @@ class LLMBittleController:
         """Process a tool call from Claude"""
         logger.debug("tool call: %s args=%s", tool_name, tool_input)
         start = time.perf_counter()
-        if tool_name == "bittle_execute_skill":
-            result = await self.execute_skill(tool_input["skill_name"])
-        elif tool_name == "bittle_control_motor":
-            result = await self.control_motor(
-                tool_input["motor_name"],
-                tool_input["angle"],
-                tool_input.get("duration", 0.1),
-            )
-        elif tool_name == "bittle_sequence_motion":
-            result = await self.sequence_motion(
-                tool_input["sequence"], tool_input.get("repeat", 1)
-            )
-        elif tool_name == "bittle_get_status":
-            result = await self.get_status()
-        elif tool_name == "bittle_beep":
-            result = await self.beep(
-                tool_input.get("frequency", 1000),
-                tool_input.get("duration", 100),
-            )
-        elif tool_name == "bittle_calibrate_motor":
-            result = await self.calibrate_motor(
-                tool_input["motor_name"],
-                tool_input.get("offset", 0),
-            )
-        elif tool_name == "bittle_read_light":
-            result = await self.read_light(tool_input.get("side", "both"))
-        elif tool_name == "bittle_read_distance":
-            result = await self.read_distance(tool_input.get("side", "both"))
-        elif tool_name == "bittle_read_touch":
-            result = await self.read_touch(tool_input.get("side", "both"))
-        elif tool_name == "bittle_read_back_touch":
-            result = await self.read_back_touch()
-        elif tool_name == "bittle_read_imu":
-            result = await self.read_imu()
-        elif tool_name == "bittle_read_gesture":
-            result = await self.read_gesture(tool_input.get("timeout", 5.0))
-        elif tool_name == "bittle_read_vision":
-            result = await self.read_vision(tool_input.get("timeout", 10.0))
-        elif tool_name == "bittle_activate_light":
-            result = await self.activate_light()
-        elif tool_name == "bittle_activate_distance":
-            result = await self.activate_distance()
-        elif tool_name == "bittle_activate_touch":
-            result = await self.activate_touch()
-        elif tool_name == "bittle_activate_back_touch":
-            result = await self.activate_back_touch()
-        elif tool_name == "bittle_activate_gesture":
-            result = await self.activate_gesture(tool_input.get("reactions", False))
-        elif tool_name == "bittle_activate_vision":
-            result = await self.activate_vision(tool_input.get("reactions", False))
-        elif tool_name == "bittle_deactivate_light":
-            result = await self.deactivate_light()
-        elif tool_name == "bittle_deactivate_distance":
-            result = await self.deactivate_distance()
-        elif tool_name == "bittle_deactivate_touch":
-            result = await self.deactivate_touch()
-        elif tool_name == "bittle_deactivate_back_touch":
-            result = await self.deactivate_back_touch()
-        elif tool_name == "bittle_deactivate_gesture":
-            result = await self.deactivate_gesture()
-        elif tool_name == "bittle_deactivate_vision":
-            result = await self.deactivate_vision()
-        else:
-            result = ToolResult(success=False, message=f"Unknown tool: {tool_name}")
-            logger.debug("unknown tool requested: %s", tool_name)
+        # The robot's BLE link is ONE connection with a shared response queue,
+        # and its reconnect / start_notify path is not safe for two actors at
+        # once. The LLM chat loop and the background monitor are exactly those
+        # two actors, so serialize every tool call against the monitor's poll —
+        # only one of them may be on the link at any moment. Without this the
+        # monitor can drain a skill's echo (e.g. "sit=400") into a sensor read,
+        # or two reconnects can race ("notifications already started").
+        async with self.sensor_lock:
+            if tool_name == "bittle_execute_skill":
+                result = await self.execute_skill(tool_input["skill_name"])
+            elif tool_name == "bittle_control_motor":
+                result = await self.control_motor(
+                    tool_input["motor_name"],
+                    tool_input["angle"],
+                    tool_input.get("duration", 0.1),
+                )
+            elif tool_name == "bittle_sequence_motion":
+                result = await self.sequence_motion(
+                    tool_input["sequence"], tool_input.get("repeat", 1)
+                )
+            elif tool_name == "bittle_get_status":
+                result = await self.get_status()
+            elif tool_name == "bittle_beep":
+                result = await self.beep(
+                    tool_input.get("frequency", 1000),
+                    tool_input.get("duration", 100),
+                )
+            elif tool_name == "bittle_calibrate_motor":
+                result = await self.calibrate_motor(
+                    tool_input["motor_name"],
+                    tool_input.get("offset", 0),
+                )
+            elif tool_name == "bittle_read_light":
+                result = await self.read_light(tool_input.get("side", "both"))
+            elif tool_name == "bittle_read_distance":
+                result = await self.read_distance(tool_input.get("side", "both"))
+            elif tool_name == "bittle_read_touch":
+                result = await self.read_touch(tool_input.get("side", "both"))
+            elif tool_name == "bittle_read_back_touch":
+                result = await self.read_back_touch()
+            elif tool_name == "bittle_read_imu":
+                result = await self.read_imu()
+            elif tool_name == "bittle_read_gesture":
+                result = await self.read_gesture(tool_input.get("timeout", 5.0))
+            elif tool_name == "bittle_read_vision":
+                result = await self.read_vision(tool_input.get("timeout", 10.0))
+            elif tool_name == "bittle_activate_back_touch":
+                result = await self.activate_back_touch()
+            elif tool_name == "bittle_activate_gesture":
+                result = await self.activate_gesture(tool_input.get("reactions", False))
+            elif tool_name == "bittle_activate_vision":
+                result = await self.activate_vision(tool_input.get("reactions", False))
+            elif tool_name == "bittle_deactivate_light":
+                result = await self.deactivate_light()
+            elif tool_name == "bittle_deactivate_distance":
+                result = await self.deactivate_distance()
+            elif tool_name == "bittle_deactivate_touch":
+                result = await self.deactivate_touch()
+            elif tool_name == "bittle_deactivate_back_touch":
+                result = await self.deactivate_back_touch()
+            elif tool_name == "bittle_deactivate_gesture":
+                result = await self.deactivate_gesture()
+            elif tool_name == "bittle_deactivate_vision":
+                result = await self.deactivate_vision()
+            else:
+                result = ToolResult(success=False, message=f"Unknown tool: {tool_name}")
+                logger.debug("unknown tool requested: %s", tool_name)
 
         result_json = json.dumps(result.to_dict())
         logger.debug(
@@ -951,6 +1178,49 @@ class LLMBittleController:
             result_json,
         )
         return result_json
+
+    def _monitor_prompt_section(self) -> str:
+        """The 'Background Sensor Monitor' section of the system prompt,
+        tailored to which shared-socket sensor is actually clipped in."""
+        if self.monitor:
+            attached = self.monitor.sensor
+            others = [s for s in ATTACHABLE_SENSORS if s != attached]
+            safety = (
+                "- Safety: if the attached sensor reads something near/very near "
+                "(distance), or that it is touched (touch), while you are walking, turn "
+                "or stop instead of continuing straight\n"
+            )
+            return (
+                "## Background Sensor Monitor (running)\n\n"
+                "Only ONE sensor is clipped into the robot's single shared head socket — "
+                "the light, distance, and touch sensors all sit on the same pins and are "
+                f"alternate functions of it. The attached sensor is: {attached}. The other "
+                f"shared-socket sensor(s) ({', '.join(others)}) are NOT present: do not read "
+                "them; they return nothing, and activating one would switch the attached "
+                "sensor off.\n\n"
+                "A background worker samples the attached " + attached + " sensor continuously "
+                "and has a small model analyze the trend against the user's goal. Before each "
+                "of your replies a fresh \"[SENSOR MONITOR]\" report is inserted into your "
+                "context.\n"
+                "- For goals with a stop condition (\"walk forward until it gets bright\", "
+                "\"back away until the object is far\"): act in short steps — walk a couple of "
+                "steps, then check the report; when the analyst says \"Goal check: MET\", "
+                "stop and confirm it to the user\n"
+                + safety
+            )
+        return (
+            "## Background Sensor Monitor (when running with --monitor)\n\n"
+            "A background worker samples the attached sensor continuously and has a small "
+            "model analyze the trend against the user's goal. Before each of your replies a "
+            "fresh \"[SENSOR MONITOR]\" report is inserted into your context.\n"
+            "- For goals with a stop condition (\"walk forward until it gets bright\", "
+            "\"back away until the object is far\"): act in short steps — walk a couple of "
+            "steps, then check the report; when the analyst says \"Goal check: MET\", "
+            "stop and confirm it to the user\n"
+            "- Safety: if the attached sensor reads something near/very near (distance), or "
+            "that it is touched (touch), while you are walking, turn or stop instead of "
+            "continuing straight\n"
+        )
 
     def get_system_prompt(self) -> str:
         """Return the system prompt for Claude"""
@@ -971,9 +1241,13 @@ You can control the Bittle robot through the following tools:
 ## Sensors
 
 Use the sensor tools to react to the world around the robot:
-- bittle_read_light — ambient light level on each side ('L', 'R', or 'both')
-- bittle_read_distance — IR distance to nearby objects; a closer object gives a lower value
-- bittle_read_touch — front touch pads; 1 = touched, 0 = not touched
+- bittle_read_light — ambient light level on each side ('L', 'R', or 'both'). This is a
+  plain read only — it does NOT make the dog react to the light (the built-in
+  light-tracking is a separate firmware behavior you must not switch on)
+- bittle_read_distance — IR distance to nearby objects; a closer object gives a lower value.
+  Plain read only — it does NOT make the dog react to the distance
+- bittle_read_touch — front touch pads; 1 = touched, 0 = not touched. Plain read only — it
+  does NOT make the dog react to being touched
 - bittle_read_back_touch — which back pad was touched (Front Left / Front Right / Center / Back)
 - bittle_read_imu — accelerometer + gyroscope, useful for checking balance and orientation
 - bittle_read_gesture — a hand gesture (up / down / left / right); ask the user to wave a hand
@@ -989,14 +1263,22 @@ Use the sensor tools to react to the world around the robot:
 Combine perception with action, e.g. read distance before walking to avoid collisions, read touch
 to react when the robot is petted, or read the IMU to right itself if it seems unbalanced.
 
-Each sensor can also be explicitly switched on or off with the matching bittle_activate_*
-and bittle_deactivate_* tools (bittle_activate_light / bittle_deactivate_light,
-bittle_activate_distance / bittle_deactivate_distance, bittle_activate_touch /
-bittle_deactivate_touch, bittle_activate_back_touch / bittle_deactivate_back_touch,
+""" + self._monitor_prompt_section() + """
+Some sensors can be switched on or off with the matching bittle_activate_* /
+bittle_deactivate_* tools (bittle_activate_back_touch / bittle_deactivate_back_touch,
 bittle_activate_gesture / bittle_deactivate_gesture, bittle_activate_vision /
 bittle_deactivate_vision). bittle_activate_vision also has a "reactions" option that makes the
-dog track the target with its head. The read tools already enable the
-mode they need, so this is only necessary when you want to switch sensor modes yourself.
+dog track the target with its head. The read tools already enable the mode they need, so this
+is only necessary when you want to switch sensor modes yourself.
+
+The light, distance, and touch sensors are READ-ONLY on purpose: there is no
+bittle_activate_light / bittle_activate_distance / bittle_activate_touch, because enabling
+those modules (firmware 'XL' / 'XD' / 'XT') makes the dog react to them on its own — turning
+toward light, reacting to distance, reacting when petted — which overrides your control.
+Read them with bittle_read_light / bittle_read_distance / bittle_read_touch instead; those
+are plain pin reads that trigger no reaction. If one of those auto-responses is already on
+(turned on by the app or an earlier session), use the matching bittle_deactivate_light /
+bittle_deactivate_distance / bittle_deactivate_touch to switch it off.
 
 ## Guidelines
 
@@ -1034,16 +1316,25 @@ express those concepts.
         text answer.
         """
         self.conversation_history.append({"role": "user", "content": user_message})
+        if self.monitor:
+            # The analyst checks the readings against this goal, so "walk
+            # forward until it gets bright" has something to test against.
+            self.monitor.set_goal(user_message)
 
         max_rounds = 10
         content = ""
         for _ in range(max_rounds):
+            # Rebuild the messages (and re-read the monitor report) on every
+            # round so the model always sees the freshest condition state.
+            messages = [{"role": "system", "content": self.get_system_prompt()}]
+            if self.monitor:
+                report = self.monitor.report()
+                if report:
+                    messages.append({"role": "system", "content": report})
+            messages.extend(self.conversation_history)
             payload = {
                 "model": self.model,
-                "messages": [
-                    {"role": "system", "content": self.get_system_prompt()},
-                    *self.conversation_history,
-                ],
+                "messages": messages,
                 "tools": self.get_tools(),
                 "stream": False,
                 "temperature": 0.7,
@@ -1056,7 +1347,17 @@ express those concepts.
                     len(payload["messages"]),
                     len(payload["tools"]),
                 )
-                response = requests.post(self.ollama_url, json=payload)
+                # Offload the (blocking, multi-second) inference to a worker
+                # thread so the event loop stays free. A blocking requests.post
+                # here would freeze the loop — and with it the background
+                # monitor and the BLE notification handler — for the entire
+                # inference, so the model would always read a stale sensor
+                # report. Freeing the loop lets the monitor poll and the report
+                # stay fresh between tool calls.
+                loop = asyncio.get_running_loop()
+                response = await loop.run_in_executor(
+                    None, lambda: requests.post(self.ollama_url, json=payload, timeout=120)
+                )
                 response.raise_for_status()
                 result = response.json()
             except requests.exceptions.RequestException as e:
@@ -1160,12 +1461,27 @@ async def main():
                         help="take commands by voice (Whisper; pip install faster-whisper sounddevice)")
     parser.add_argument("--whisper-model", default="base.en",
                         help="Whisper model name (default base.en; small.en more accurate, ~2x slower)")
+    parser.add_argument("--monitor", action="store_true",
+                        help="run a background sensor monitor that samples the attached "
+                             "sensor and feeds an analyst model's condition report into every reply")
+    parser.add_argument("--poll-interval", type=float, default=3.0,
+                        help="sensor monitor poll interval in seconds (default 3; needs --monitor)")
+    parser.add_argument("--analyst-model", default=None,
+                        help="ollama model for the monitor's condition analysis (default: the main model)")
+    parser.add_argument("--sensor", choices=list(ATTACHABLE_SENSORS), default="light",
+                        help="which shared-socket sensor is clipped into the Bittle's head "
+                             "(only one of light/distance/touch can be attached at a time; "
+                             "default light)")
     args = parser.parse_args()
 
     controller = LLMBittleController(
         bittle_address=args.bittle_address,
         voice=args.voice,
-        whisper_model=args.whisper_model)
+        whisper_model=args.whisper_model,
+        monitor=args.monitor,
+        poll_interval=args.poll_interval,
+        analyst_model=args.analyst_model,
+        sensor=args.sensor)
 
     if not await controller.connect():
         print("\n❌ Failed to connect to Bittle")
@@ -1182,8 +1498,10 @@ async def main():
         await controller.deactivate_voice_mode()
 
     try:
+        await controller.start_monitor()
         await controller.interactive_chat()
     finally:
+        await controller.stop_monitor()
         await controller.disconnect()
         print("Program terminated.")
 
