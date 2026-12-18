@@ -524,6 +524,7 @@ class LLMBittleController:
                                 "sit", "stand", "rest", "idle",
                                 "walk_forward", "walk_backward", "walk_left", "walk_right",
                                 "trot_forward", "trot_backward",
+                                "crawl_forward", "crawl_left",
                                 "balance", "stretch", "purr", "bark",
                             ],
                         }
