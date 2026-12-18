@@ -207,6 +207,12 @@ class BittleMonitor:
                         readings = await bittle.read_distance_sensors()
                     else:  # "touch"
                         readings = await bittle.read_touch_sensors()
+            # A fully-None result means the robot didn't answer at all (BLE link
+            # dropped, or the module isn't clipped in) — treat that as a poll
+            # failure (warn + skip analysis) rather than recording L=None R=None
+            # as if it were a real sample.
+            if readings and all(v is None for v in readings.values()):
+                raise RuntimeError("robot not responding to the sensor read")
             gesture = bittle.get_last_gesture_reading()
             vision = bittle.get_last_vision_reading()
             sample = {
