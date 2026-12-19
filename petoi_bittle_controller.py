@@ -7,12 +7,21 @@ Based on: https://github.com/akihikokuroda/petoi/blob/main/bluetooth_testSkills.
 """
 
 import asyncio
+import logging
+import os
 import sys
 import re
 from typing import Optional, Tuple, Dict, Any
 from enum import Enum
 from dataclasses import dataclass, field
 from datetime import datetime
+
+# When the operator enables debug (BITTLE_DEBUG=1, honored by the
+# llm_bittle_controller* variants), also surface bleak's own diagnostics so
+# connection failures show WHO dropped the link and with what status, instead
+# of only the BleakError text.
+if os.environ.get("BITTLE_DEBUG", "").strip().lower() in ("1", "true", "yes", "on"):
+    logging.getLogger("bleak").setLevel(logging.DEBUG)
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -543,7 +552,13 @@ class BittleBLEController:
                     return False
 
             print(f"\nConnecting to {self.address}...")
-            return await self._establish()
+            # The cold first connection hits the same failure mode as a mid-
+            # session drop (the robot's nRF stack still releasing the previous
+            # link, or BlueZ tearing down asynchronously — "failed to discover
+            # services, device disconnected"), so it gets the same retry
+            # discipline a reconnect does. A single flaky attempt must not end
+            # the session.
+            return await self._connect_with_retries()
         except Exception as e:
             print(f"❌ Connection failed: {e}")
             return False
@@ -586,25 +601,20 @@ class BittleBLEController:
             return False
         return True
 
-    async def reconnect(self, attempts: int = 4) -> bool:
-        """Re-establish the link after the robot (or the OS stack) dropped it.
+    async def _connect_with_retries(self, attempts: int = 4) -> bool:
+        """Try _establish() a few times with growing delays.
 
         The Bittle's BLE stack is single-connection and slow to release the
         old link, and the OS stack (BlueZ on Linux, CoreBluetooth on macOS)
-        tears the link down asynchronously, so an early reconnection attempt
+        tears the link down asynchronously, so an early connection attempt
         usually fails: bleak raises
         ``BleakError("failed to discover services, device disconnected")``
         when the robot lets go in the middle of service discovery. Retry a
         few times with growing delays to let both sides finish releasing the
-        previous link.
+        previous link. Used for BOTH the cold first connection and mid-session
+        reconnects — the cold one fails just as often (e.g. right after the
+        phone app disconnected, or after a power cycle).
         """
-        print("↻ Connection lost — reconnecting to Bittle...")
-        await self.disconnect()
-        if not self.address:
-            self.address = await self.discover_bittle()
-            if self.address is None:
-                return False
-
         last_error = "unknown error"
         for attempt in range(1, attempts + 1):
             # Give the OS BLE stack and the robot's nRF stack time to release
@@ -615,10 +625,20 @@ class BittleBLEController:
                 return await self._establish()
             except Exception as e:
                 last_error = e
-                print(f"↻ Reconnect attempt {attempt}/{attempts} failed: {e}")
-        print(f"❌ Reconnect failed: {last_error}")
+                print(f"↻ Connect attempt {attempt}/{attempts} failed: {e}")
+        print(f"❌ Connect failed: {last_error}")
         self.connected = False
         return False
+
+    async def reconnect(self, attempts: int = 4) -> bool:
+        """Re-establish the link after the robot (or the OS stack) dropped it."""
+        print("↻ Connection lost — reconnecting to Bittle...")
+        await self.disconnect()
+        if not self.address:
+            self.address = await self.discover_bittle()
+            if self.address is None:
+                return False
+        return await self._connect_with_retries(attempts)
 
     async def _ensure_connected(self) -> bool:
         """True if the BLE link is up; otherwise attempt one reconnect."""
