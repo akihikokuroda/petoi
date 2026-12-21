@@ -691,6 +691,15 @@ class BittleBLEController:
                 except Exception as e:
                     last_error = e
                     print(f"❌ Failed to send command: {e}")
+                    # GATT "Unlikely Error" (0x0E) right after a (re)connect
+                    # means the link is UP but the dog's nRF stack is still
+                    # releasing its previous link. A full disconnect/reconnect
+                    # here churns the link further and makes the dog
+                    # re-transmit (one read coming back as '===136136136');
+                    # settle and retry the write on the SAME link instead.
+                    if self.client and self.client.is_connected:
+                        await asyncio.sleep(1.0)
+                        continue
             else:
                 print(f"↻ Link down before attempt {attempt}/{retries} — reconnecting...")
             if not await self.reconnect():
@@ -860,7 +869,15 @@ class BittleBLEController:
 
             if responses:
                 # Join without spaces to preserve format like "=0"
-                combined = "".join(responses)
+                # A flaky link — or the dog still releasing its previous link —
+                # can deliver the same notification several times in a row
+                # ('=', '136', '=', '136', ...). Collapse consecutive duplicate
+                # fragments before joining so the parser sees ONE clean
+                # response instead of '===136136136'.
+                combined = "".join(
+                    f for i, f in enumerate(responses)
+                    if i == 0 or f != responses[i - 1]
+                )
                 print(f"Raw responses: {responses}")
                 print(f"Combined: {repr(combined)}")
                 return await self.parse_light_sensor_response(combined)
@@ -933,7 +950,15 @@ class BittleBLEController:
                     break
 
             if responses:
-                combined = "".join(responses)
+                # A flaky link — or the dog still releasing its previous link —
+                # can deliver the same notification several times in a row
+                # ('=', '136', '=', '136', ...). Collapse consecutive duplicate
+                # fragments before joining so the parser sees ONE clean
+                # response instead of '===136136136'.
+                combined = "".join(
+                    f for i, f in enumerate(responses)
+                    if i == 0 or f != responses[i - 1]
+                )
                 print(f"Raw responses: {responses}")
                 print(f"Combined: {repr(combined)}")
                 return await self.parse_distance_response(combined)
@@ -966,20 +991,20 @@ class BittleBLEController:
         """
         try:
             response = response.strip()
-            if "=" in response:
-                value_str = response.split("=", 1)[1]
-                value_str = value_str.rstrip("=, \t\r\n").strip()
-                if re.fullmatch(r"\d+", value_str):
-                    reading = DistanceSensorReading(
-                        value=int(value_str),
-                        raw_value=response,
-                    )
-                    self.last_distance_reading = reading
-                    print(f"✓ Parsed distance value: {reading.value}")
-                    return reading
-                print(f"❌ Invalid distance value: {response}")
-                return None
-            print(f"❌ Unrecognized distance response: {response}")
+            # A flaky link — or the dog still releasing its previous link — can
+            # deliver the same value several times in one drain (e.g.
+            # '===136136136'). Take the first well-formed '=<value>' instead of
+            # requiring the whole string to be exactly one.
+            m = re.search(r"=(\d+)", response)
+            if m:
+                reading = DistanceSensorReading(
+                    value=int(m.group(1)),
+                    raw_value=response,
+                )
+                self.last_distance_reading = reading
+                print(f"✓ Parsed distance value: {reading.value}")
+                return reading
+            print(f"❌ Invalid distance value: {response}")
             return None
         except Exception as e:
             print(f"❌ Failed to parse distance response: {e}")
@@ -1030,7 +1055,15 @@ class BittleBLEController:
                     break
 
             if responses:
-                combined = "".join(responses)
+                # A flaky link — or the dog still releasing its previous link —
+                # can deliver the same notification several times in a row
+                # ('=', '136', '=', '136', ...). Collapse consecutive duplicate
+                # fragments before joining so the parser sees ONE clean
+                # response instead of '===136136136'.
+                combined = "".join(
+                    f for i, f in enumerate(responses)
+                    if i == 0 or f != responses[i - 1]
+                )
                 print(f"Raw responses: {responses}")
                 print(f"Combined: {repr(combined)}")
                 return await self.parse_touch_response(combined)
@@ -1062,20 +1095,20 @@ class BittleBLEController:
         """
         try:
             response = response.strip()
-            if "=" in response:
-                value_str = response.split("=", 1)[1]
-                value_str = value_str.rstrip("=, \t\r\n").strip()
-                if re.fullmatch(r"\d+", value_str):
-                    reading = TouchSensorReading(
-                        value=int(value_str),
-                        raw_value=response,
-                    )
-                    self.last_touch_reading = reading
-                    state = "touched" if reading.value == 1 else "no touch"
-                    print(f"✓ Parsed touch: {state} (value={reading.value})")
-                    return reading
-                print(f"❌ Invalid touch value: {response}")
-                return None
+            # Repeated-value tolerant: a flaky link can drain the same value
+            # several times (see parse_distance_response).
+            m = re.search(r"=(\d+)", response)
+            if m:
+                reading = TouchSensorReading(
+                    value=int(m.group(1)),
+                    raw_value=response,
+                )
+                self.last_touch_reading = reading
+                state = "touched" if reading.value == 1 else "no touch"
+                print(f"✓ Parsed touch: {state} (value={reading.value})")
+                return reading
+            print(f"❌ Invalid touch value: {response}")
+            return None
             print(f"❌ Unrecognized touch response: {response}")
             return None
         except Exception as e:
@@ -1119,7 +1152,15 @@ class BittleBLEController:
                     break
 
             if responses:
-                combined = "".join(responses)
+                # A flaky link — or the dog still releasing its previous link —
+                # can deliver the same notification several times in a row
+                # ('=', '136', '=', '136', ...). Collapse consecutive duplicate
+                # fragments before joining so the parser sees ONE clean
+                # response instead of '===136136136'.
+                combined = "".join(
+                    f for i, f in enumerate(responses)
+                    if i == 0 or f != responses[i - 1]
+                )
                 print(f"Raw responses: {responses}")
                 print(f"Combined: {repr(combined)}")
                 return await self.parse_back_touch_response(combined)
@@ -1139,37 +1180,34 @@ class BittleBLEController:
         """
         try:
             response = response.strip()
-            if "=" in response:
-                value_str = response.split("=", 1)[1]
-                value_str = value_str.rstrip("=, \t\r\n").strip()
-                if not re.fullmatch(r"\d+", value_str):
-                    print(f"❌ Invalid back touch value: {response}")
-                    return None
+            # Repeated-value tolerant: a flaky link can drain the same value
+            # several times (see parse_distance_response).
+            m = re.search(r"=(\d+)", response)
+            if not m:
+                print(f"❌ Invalid back touch value: {response}")
+                return None
 
-                raw = int(value_str)
-                reading = BackTouchSensorReading(value=raw, raw_value=response)
+            raw = int(m.group(1))
+            reading = BackTouchSensorReading(value=raw, raw_value=response)
 
-                # Decode the raw analog value into a touch location, matching
-                # the reference robot.py readBackTouchSensorVal() logic.
-                if raw > 0 and raw < 600:
-                    reading.ok = False
-                    reading.touch_id = -1
-                    reading.location = "No touch (check sensor connection)"
-                elif raw < 2400:
-                    index = min(int(raw // 600), len(BACK_TOUCH_PAD_MAP) - 1)
-                    reading.touch_id = BACK_TOUCH_PAD_MAP[index]
-                    reading.location = BACK_TOUCH_LOCATIONS[reading.touch_id - 1]
-                else:
-                    reading.touch_id = 0
-                    reading.location = "No touch"
+            # Decode the raw analog value into a touch location, matching
+            # the reference robot.py readBackTouchSensorVal() logic.
+            if raw > 0 and raw < 600:
+                reading.ok = False
+                reading.touch_id = -1
+                reading.location = "No touch (check sensor connection)"
+            elif raw < 2400:
+                index = min(int(raw // 600), len(BACK_TOUCH_PAD_MAP) - 1)
+                reading.touch_id = BACK_TOUCH_PAD_MAP[index]
+                reading.location = BACK_TOUCH_LOCATIONS[reading.touch_id - 1]
+            else:
+                reading.touch_id = 0
+                reading.location = "No touch"
 
-                self.last_back_touch_reading = reading
-                print(f"✓ Parsed back touch: {reading.location} "
-                      f"(value={reading.value}, id={reading.touch_id})")
-                return reading
-
-            print(f"❌ Unrecognized back touch response: {response}")
-            return None
+            self.last_back_touch_reading = reading
+            print(f"✓ Parsed back touch: {reading.location} "
+                  f"(value={reading.value}, id={reading.touch_id})")
+            return reading
         except Exception as e:
             print(f"❌ Failed to parse back touch response: {e}")
             return None
@@ -1187,18 +1225,17 @@ class BittleBLEController:
             # Handle analog read format: =value (e.g. "=512"). The '=' need not
             # be the first character — a concurrent skill/status stream can have
             # drained stray tokens alongside the reading (e.g. "wkFsit...!=35"),
-            # so locate the '=' rather than requiring it at the start. This
-            # mirrors parse_distance_response, which already handles it.
-            if "=" in response:
-                value_str = response.split("=", 1)[1].rstrip("=, \t\r\n").strip()
-                if re.fullmatch(r"\d+", value_str):
-                    reading = LightSensorReading(
-                        brightness=int(value_str),
-                        raw_value=response,
-                    )
-                    self.last_light_reading = reading
-                    print(f"✓ Parsed analog value: {int(value_str)}")
-                    return reading
+            # and a flaky link can repeat the value several times
+            # ("===136136136"), so take the first well-formed '=<value>'.
+            m = re.search(r"=(\d+)", response)
+            if m:
+                reading = LightSensorReading(
+                    brightness=int(m.group(1)),
+                    raw_value=response,
+                )
+                self.last_light_reading = reading
+                print(f"✓ Parsed analog value: {int(m.group(1))}")
+                return reading
 
             # Handle CSV format: lux,red,green,blue,cct,brightness
             parts = response.split(",")
