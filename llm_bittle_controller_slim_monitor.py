@@ -14,15 +14,19 @@ On top of the slim base (llm_bittle_controller_litert_slim.py) this adds the
 background sensor monitor from llm_bittle_controller_litert.py: a worker polls
 the attached shared-socket sensor (light / distance / touch) and a small
 analyst model reports the trend + "Goal check: MET / NOT YET" against your
-goal; the report is injected before every main-model reply. The ANALYST runs
-on the HAILO processor (hailo-ollama, default http://localhost:8000, model
-HAILO_MODEL default qwen2:1.5b) while the MAIN model stays on LiteRT-LM.
+goal; the report is injected before every main-model reply. By default the
+ANALYST runs on the HAILO processor (hailo-ollama, default http://localhost:8000,
+model HAILO_MODEL default qwen2:1.5b); with --analyst-backend cpu it runs on
+the Raspberry Pi CPU instead, on the LiteRT-LM server (default
+http://localhost:9379, model = the main LiteRT-LM model). The MAIN model
+always stays on LiteRT-LM.
 
 Usage:
     python llm_bittle_controller_slim_monitor.py
     python llm_bittle_controller_slim_monitor.py --monitor             # + background sensor monitor
     python llm_bittle_controller_slim_monitor.py --monitor --sensor distance
     python llm_bittle_controller_slim_monitor.py --monitor --analyst-model qwen3:1.7b
+    python llm_bittle_controller_slim_monitor.py --monitor --analyst-backend cpu  # analyst on the Pi CPU (LiteRT-LM)
     python llm_bittle_controller_slim_monitor.py --voice              # speak commands
     python llm_bittle_controller_slim_monitor.py --voice --whisper-model small.en
 
@@ -35,9 +39,14 @@ Requires a running `litert-lm serve` (default http://localhost:9379):
     litert-lm import --from-huggingface-repo google/gemma-3n-E2B-it-litert-lm gemma-3n-E2B-it-int4.litertlm gemma4-e2b
     litert-lm serve --host 127.0.0.1 --port 9379
 
-With --monitor, also requires the hailo-ollama server on the Hailo machine
-(default http://localhost:8000, see llm_bittle_controller_hailo.py):
+With --monitor and --analyst-backend hailo (default), also requires the
+hailo-ollama server on the Hailo machine (default http://localhost:8000, see
+llm_bittle_controller_hailo.py):
     curl http://localhost:8000/hailo/v1/list     # confirm the analyst model is loaded
+
+With --monitor --analyst-backend cpu, the analyst instead uses the LiteRT-LM
+server already required for the main model (default http://localhost:9379); no
+extra server is needed.
 """
 
 import argparse
@@ -116,7 +125,8 @@ class BittleMonitor:
 
     It runs as a task on the shared event loop (the BLE client is bound to
     that loop, so a plain thread cannot drive it) and offloads the blocking
-    Hailo (hailo-ollama) call to a worker thread. ``LLMBittleController.chat()`` reads
+    analyst call (Hailo NPU via hailo-ollama, or the Pi CPU via LiteRT-LM —
+    see the controller's ``analyst_backend``) to a worker thread. ``LLMBittleController.chat()`` reads
     ``report()`` before every model call, so the main LLM always sees a fresh
     condition summary — which is what makes goals like "walk forward until
     it gets bright" work: the main model walks a step, re-reads the report,
@@ -135,7 +145,7 @@ class BittleMonitor:
             raise ValueError(
                 f"sensor must be one of {list(ATTACHABLE_SENSORS)}, got {sensor!r}")
         self.controller = controller
-        # bittle / hailo_url are read from the controller at use time, not
+        # bittle / analyst_url are read from the controller at use time, not
         # cached here, so the robot link can be (re)established underneath us.
         self.analyst_model = analyst_model or controller.analyst_model_default
         self.poll_interval = poll_interval
@@ -168,7 +178,10 @@ class BittleMonitor:
             return
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._run(), name="bittle-monitor")
-        print(f"👁 Sensor monitor started (poll {self.poll_interval:.0f}s, analyst: {self.analyst_model})")
+        print(
+            f"👁 Sensor monitor started (poll {self.poll_interval:.0f}s, "
+            f"analyst: {self.analyst_model} on {self.controller.analyst_backend})"
+        )
 
     async def stop(self) -> None:
         if self._stop_event:
@@ -312,11 +325,16 @@ class BittleMonitor:
         )
 
     def _call_analyst(self, prompt: str) -> str:
+        if self.controller.analyst_backend == "cpu":
+            return self._call_analyst_cpu(prompt)
+        return self._call_analyst_hailo(prompt)
+
+    def _call_analyst_hailo(self, prompt: str) -> str:
         # The analyst runs on the Hailo processor via hailo-ollama's
         # Ollama-compatible /api/chat: the response lives in message.content
         # (not OpenAI-style choices), matching llm_bittle_controller_hailo.py.
         resp = requests.post(
-            self.controller.hailo_url,
+            self.controller.analyst_url,
             json={
                 "model": self.analyst_model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -331,6 +349,25 @@ class BittleMonitor:
         )
         resp.raise_for_status()
         return resp.json().get("message", {}).get("content") or ""
+
+    def _call_analyst_cpu(self, prompt: str) -> str:
+        # The analyst runs on the Raspberry Pi CPU via the LiteRT-LM server's
+        # OpenAI-compatible /v1/chat/completions (the same server the main model
+        # uses by default). The response is OpenAI-style:
+        # choices[0].message.content — unlike the Hailo/Ollama shape above.
+        resp = requests.post(
+            self.controller.analyst_url,
+            json={
+                "model": self.analyst_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "temperature": 0.2,
+            },
+            timeout=60,
+        )
+        resp.raise_for_status()
+        choices = resp.json().get("choices") or [{}]
+        return choices[0].get("message", {}).get("content") or ""
 
     async def _analyze(self) -> None:
         try:
@@ -398,7 +435,10 @@ class LLMBittleController:
                  voice: bool = False, whisper_model: str = "base.en",
                  monitor: bool = False, poll_interval: float = 3.0,
                  analyst_model: Optional[str] = None, sensor: str = "light",
-                 max_tokens: Optional[int] = None):
+                 analyst_backend: str = "hailo", max_tokens: Optional[int] = None):
+        if analyst_backend not in ("hailo", "cpu"):
+            raise ValueError(
+                f"analyst_backend must be 'hailo' or 'cpu', got {analyst_backend!r}")
         self.bittle = BittleBLEController(address=bittle_address, command_delay=0.05)
         # LiteRT-LM `litert-lm serve` defaults to 0.0.0.0:9379
         base_url = os.environ.get("LITERT_LM_URL", "http://localhost:9379").rstrip("/")
@@ -411,15 +451,28 @@ class LLMBittleController:
         if max_tokens is None:
             max_tokens = int(os.environ.get("LITERT_LM_MAX_TOKENS", self.MAX_CONTEXT_TOKENS))
         self.max_tokens = max_tokens
-        # Monitor analyst backend: Hailo via hailo-ollama (Ollama API).
-        # Same defaults as llm_bittle_controller_hailo.py; point HAILO_OLLAMA_URL
-        # at the Hailo machine if the server runs elsewhere.
-        hailo_base = os.environ.get("HAILO_OLLAMA_URL", "http://localhost:8000").rstrip("/")
-        self.hailo_url = f"{hailo_base}/api/chat"
-        self.analyst_model_default = os.environ.get("HAILO_MODEL", "qwen2:1.5b")
-        # The server unloads the model from the chip this long after the last
-        # request (hailo-ollama's built-in default is only 5 min); keep it
-        # resident between polls. Pass -1 to never unload.
+        # Monitor analyst backend — where the monitor's analyst model runs:
+        #   "hailo" — the Hailo NPU, via hailo-ollama's Ollama-compatible API
+        #             (default).
+        #   "cpu"   — the Raspberry Pi CPU, via the LiteRT-LM server's
+        #             OpenAI-compatible API (the same server the main model
+        #             uses by default).
+        self.analyst_backend = analyst_backend
+        if analyst_backend == "cpu":
+            # Default to the main LiteRT-LM server; point CPU_ANALYST_URL at a
+            # separate Pi server if the analyst model lives elsewhere.
+            cpu_base = os.environ.get("CPU_ANALYST_URL", base_url).rstrip("/")
+            self.analyst_url = f"{cpu_base}/v1/chat/completions"
+            self.analyst_model_default = os.environ.get("CPU_ANALYST_MODEL", self.model)
+        else:
+            # Same defaults as llm_bittle_controller_hailo.py; point
+            # HAILO_OLLAMA_URL at the Hailo machine if the server runs elsewhere.
+            hailo_base = os.environ.get("HAILO_OLLAMA_URL", "http://localhost:8000").rstrip("/")
+            self.analyst_url = f"{hailo_base}/api/chat"
+            self.analyst_model_default = os.environ.get("HAILO_MODEL", "qwen2:1.5b")
+        # Hailo-only: the server unloads the model from the chip this long
+        # after the last request (hailo-ollama's built-in default is only 5
+        # min); keep it resident between polls. Pass -1 to never unload.
         self.keep_alive = int(os.environ.get("HAILO_KEEP_ALIVE", "3600"))
         self.conversation_history = []
         # Serializes request/response robot traffic: the monitor's poll and the
@@ -1433,13 +1486,18 @@ async def main():
                         help="Whisper model name (default base.en; small.en more accurate, ~2x slower)")
     parser.add_argument("--monitor", action="store_true",
                         help="run a background sensor monitor: it samples the attached sensor "
-                             "and a Hailo-hosted analyst model feeds a condition report into "
+                             "and an analyst model feeds a condition report into "
                              "every reply")
     parser.add_argument("--poll-interval", type=float, default=3.0,
                         help="sensor monitor poll interval in seconds (default 3; needs --monitor)")
+    parser.add_argument("--analyst-backend", choices=["hailo", "cpu"], default="hailo",
+                        help="where the monitor's analyst model runs: 'hailo' (default, the "
+                             "Hailo NPU via hailo-ollama) or 'cpu' (the Raspberry Pi CPU via "
+                             "the LiteRT-LM server); needs --monitor")
     parser.add_argument("--analyst-model", default=None,
-                        help="model for the monitor's condition analysis on Hailo "
-                             "(default: HAILO_MODEL or qwen2:1.5b; needs --monitor)")
+                        help="model for the monitor's condition analysis "
+                             "(default: HAILO_MODEL/qwen2:1.5b for --analyst-backend hailo, "
+                             "or the main LiteRT-LM model for --analyst-backend cpu; needs --monitor)")
     parser.add_argument("--sensor", choices=list(ATTACHABLE_SENSORS), default="light",
                         help="which shared-socket sensor is clipped into the Bittle's head "
                              "(only one of light/distance/touch can be attached at a time; "
@@ -1458,6 +1516,7 @@ async def main():
         poll_interval=args.poll_interval,
         analyst_model=args.analyst_model,
         sensor=args.sensor,
+        analyst_backend=args.analyst_backend,
         max_tokens=args.max_tokens)
 
     if not await controller.connect():
@@ -1467,8 +1526,12 @@ async def main():
         print("  2. Pair Bittle via Bluetooth settings")
         print("  3. Ensure `litert-lm serve` is running (default: http://localhost:9379)")
         if args.monitor:
-            print("  4. Ensure `hailo-ollama` is running for the monitor's analyst "
-                  "(default: http://localhost:8000)")
+            if args.analyst_backend == "cpu":
+                print("  4. Ensure the LiteRT-LM server is running for the monitor's "
+                      "analyst (cpu backend; default: http://localhost:9379)")
+            else:
+                print("  4. Ensure `hailo-ollama` is running for the monitor's analyst "
+                      "(default: http://localhost:8000)")
         sys.exit(1)
 
     if controller.voice:
