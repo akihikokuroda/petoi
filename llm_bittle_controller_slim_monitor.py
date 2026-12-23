@@ -18,7 +18,10 @@ goal; the report is injected before every main-model reply. By default the
 ANALYST runs on the HAILO processor (hailo-ollama, default http://localhost:8000,
 model HAILO_MODEL default qwen2:1.5b); with --analyst-backend cpu it runs on
 the Raspberry Pi CPU instead, on the LiteRT-LM server (default
-http://localhost:9379, model = the main LiteRT-LM model). The MAIN model
+http://localhost:9379, model = the main LiteRT-LM model). In cpu mode the
+ANALYST and the MAIN model share one server, so their inference is serialized
+(an analyst poll never generates in the middle of the main model's reply); the
+per-poll heartbeat is also suppressed while you're typing. The MAIN model
 always stays on LiteRT-LM.
 
 Usage:
@@ -254,7 +257,14 @@ class BittleMonitor:
 
     def _heartbeat(self, sample: dict) -> None:
         """One visible line per poll so the user can see the monitor is
-        actually sampling, and what the analyst concluded for the goal."""
+        actually sampling, and what the analyst concluded for the goal.
+
+        Suppressed while the user is typing (controller.awaiting_input): a
+        print here would land on the "You: " prompt line and smear the
+        interactive input.
+        """
+        if self.controller.awaiting_input:
+            return
         line = self._sample_line(sample)
         if self.analysis:
             for ln in self.analysis.splitlines():
@@ -370,10 +380,22 @@ class BittleMonitor:
         return choices[0].get("message", {}).get("content") or ""
 
     async def _analyze(self) -> None:
+        prompt = self._analyst_prompt()
+        loop = asyncio.get_running_loop()
+        # When the analyst shares the LiteRT-LM server with the main model
+        # (--analyst-backend cpu), take the same inference_lock chat() holds so
+        # we never generate concurrently on one server. The Hailo analyst is on
+        # a separate server, so it runs free.
+        share_lock = (
+            self.controller.inference_lock
+            if self.controller.analyst_backend == "cpu" else None
+        )
         try:
-            analysis = await asyncio.get_running_loop().run_in_executor(
-                None, self._call_analyst, self._analyst_prompt()
-            )
+            if share_lock is not None:
+                async with share_lock:
+                    analysis = await loop.run_in_executor(None, self._call_analyst, prompt)
+            else:
+                analysis = await loop.run_in_executor(None, self._call_analyst, prompt)
             self.analysis = analysis.strip() or None
             self.analysis_error = None
             logger.debug("monitor analysis: %r", self.analysis)
@@ -478,6 +500,17 @@ class LLMBittleController:
         # Serializes request/response robot traffic: the monitor's poll and the
         # LLM's tool calls share the robot's single BLE response queue.
         self.sensor_lock = asyncio.Lock()
+        # Serializes inference on the LiteRT-LM server. With --analyst-backend
+        # cpu the ANALYST and the MAIN model are the same server (the Pi CPU),
+        # so we must not let the analyst's per-poll request pile on top of the
+        # main model's generation (that starves the main model / can trip up a
+        # single-worker server). The Hailo analyst is on a different server, so
+        # it never takes this lock. See _analyze() and chat().
+        self.inference_lock = asyncio.Lock()
+        # Set while interactive_chat() is blocked reading a line from the user.
+        # The monitor's per-poll print is suppressed for this window so it can't
+        # smear the "You: " prompt (see BittleMonitor._heartbeat).
+        self.awaiting_input = False
         self.sensor = sensor  # which shared-socket sensor is clipped in
         self.monitor = (
             BittleMonitor(self, poll_interval=poll_interval,
@@ -1319,10 +1352,16 @@ what the robot did.""" + self._monitor_prompt_section()
                 # it the monitor's poll and the BLE notification handler for
                 # the entire inference, so the model would always read a stale
                 # sensor report.
+                #
+                # Hold inference_lock for the whole request: when the analyst
+                # shares this server (--analyst-backend cpu) it will wait here
+                # instead of generating concurrently and stealing the CPU /
+                # server slot mid-generation.
                 loop = asyncio.get_running_loop()
-                response = await loop.run_in_executor(
-                    None, lambda: requests.post(self.litert_lm_url, json=payload, timeout=120)
-                )
+                async with self.inference_lock:
+                    response = await loop.run_in_executor(
+                        None, lambda: requests.post(self.litert_lm_url, json=payload, timeout=120)
+                    )
                 response.raise_for_status()
                 result = response.json()
                 logger.debug(
@@ -1454,7 +1493,13 @@ what the robot did.""" + self._monitor_prompt_section()
                         continue
                     print(f"You: {user_input}\n")
                 else:
-                    user_input = await loop.run_in_executor(None, input, "You: ")
+                    # Quiet the monitor's per-poll print while we block on the
+                    # user's line so it can't land on the prompt (see _heartbeat).
+                    self.awaiting_input = True
+                    try:
+                        user_input = await loop.run_in_executor(None, input, "You: ")
+                    finally:
+                        self.awaiting_input = False
                     user_input = user_input.strip()
                     if not user_input:
                         continue
